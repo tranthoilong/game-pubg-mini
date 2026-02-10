@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<title>PUBG Mini 2D – Full AI + Cover + Collision</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;background:#111;font-family:Arial}
+canvas{display:block;background:#222}
+
+/* HUD */
+#hud{
+  position:fixed;top:10px;left:10px;
+  color:#0f0;background:rgba(0,0,0,.65);
+  padding:10px;border-radius:6px;font-size:14px;
+  line-height:1.4;z-index:5
+}
+#pickup{
+  position:fixed;bottom:40px;left:50%;
+  transform:translateX(-50%);
+  background:rgba(0,0,0,.7);color:#fff;
+  padding:6px 12px;border-radius:6px;
+  display:none;z-index:6
+}
+#minimap{
+  position:fixed;right:10px;top:10px;
+  width:150px;height:150px;
+  background:#000;border:2px solid #0f0;z-index:5
+}
+
+/* OVERLAY */
+#overlay{
+  position:fixed;inset:0;
+  background:rgba(0,0,0,.85);
+  display:flex;align-items:center;justify-content:center;
+  z-index:10;color:#fff
+}
+#box{
+  background:#111;border:2px solid #0f0;
+  padding:20px;border-radius:8px;width:420px;text-align:center
+}
+#box button{
+  width:100%;padding:12px;margin-top:15px;
+  background:#0f0;border:none;cursor:pointer;font-size:16px
+}
+</style>
+</head>
+<body>
+
+<div id="overlay">
+  <div id="box">
+    <h2>PUBG Mini 2D</h2>
+    <p>
+      WASD: Di chuyển<br>
+      Chuột: Ngắm | Click: Bắn<br>
+      R: Reload | E: Nhặt đồ<br>
+      Enemy truy tìm + dùng vật cản
+    </p>
+    <button id="playBtn">PLAY</button>
+  </div>
+</div>
+
+<canvas id="game"></canvas>
+<canvas id="minimap"></canvas>
+<div id="hud"></div>
+<div id="pickup">Press E to pick up</div>
+
+<script>
+/* ================= CONFIG ================= */
+const CONFIG={
+  mapSize:2000,
+  enemyCount:6,
+  enemySpeed:1.2,
+  enemyViewRange:700,
+  enemyFireRate:1100,
+  enemyBulletSpeed:6,
+  enemyDamage:6,
+  zoneDamage:6,
+  zoneShrink:0.18,
+  zoneMinRadius:120,
+  bulletRange:420,
+  obstacleCount:20,
+  viewRadius:380,
+  viewConeAngle:75,
+  viewConeOpacity:0.07
+};
+
+/* ================= CANVAS ================= */
+const canvas=document.getElementById("game");
+const ctx=canvas.getContext("2d");
+const mini=document.getElementById("minimap");
+const mctx=mini.getContext("2d");
+function resize(){canvas.width=innerWidth;canvas.height=innerHeight}
+addEventListener("resize",resize);resize();
+
+/* ================= INPUT ================= */
+const keys={}; let mouse={x:0,y:0,click:false};
+addEventListener("keydown",e=>keys[e.key.toLowerCase()]=true);
+addEventListener("keyup",e=>keys[e.key.toLowerCase()]=false);
+addEventListener("mousemove",e=>{mouse.x=e.clientX;mouse.y=e.clientY});
+addEventListener("mousedown",()=>mouse.click=true);
+
+/* ================= AUDIO ================= */
+const audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+function beep(f,d,v){
+  const o=audioCtx.createOscillator();
+  const g=audioCtx.createGain();
+  o.connect(g);g.connect(audioCtx.destination);
+  o.frequency.value=f;g.gain.value=v;
+  o.start();o.stop(audioCtx.currentTime+d);
+}
+const SFX={
+  shoot:()=>beep(600,0.07,0.05),
+  hit:()=>beep(200,0.1,0.08),
+  reload:()=>beep(400,0.2,0.05),
+  pickup:()=>beep(900,0.12,0.06),
+  death:()=>beep(120,0.25,0.1)
+};
+
+/* ================= UTILS ================= */
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const clamp=(v,min,max)=>Math.max(min,Math.min(max,v));
+
+/* ================= CAMERA ================= */
+const cam={x:0,y:0};
+
+/* ================= OBSTACLE ================= */
+class Obstacle{
+  constructor(){
+    this.w=40+Math.random()*60;
+    this.h=40+Math.random()*60;
+    this.x=Math.random()*(CONFIG.mapSize-this.w);
+    this.y=Math.random()*(CONFIG.mapSize-this.h);
+  }
+  collideCircle(cx,cy,r){
+    return cx+r>this.x && cx-r<this.x+this.w &&
+           cy+r>this.y && cy-r<this.y+this.h;
+  }
+  draw(){
+    ctx.fillStyle="#555";
+    ctx.fillRect(this.x-cam.x,this.y-cam.y,this.w,this.h);
+  }
+}
+
+/* ================= ZONE ================= */
+class Zone{
+  constructor(){
+    this.x=CONFIG.mapSize/2;
+    this.y=CONFIG.mapSize/2;
+    this.r=CONFIG.mapSize/2;
+  }
+  update(){
+    if(this.r>CONFIG.zoneMinRadius)this.r=Math.max(CONFIG.zoneMinRadius,this.r-CONFIG.zoneShrink);
+    if(dist(player,this)>this.r){
+      player.hp-=CONFIG.zoneDamage*0.016;
+    }
+  }
+  draw(){
+    ctx.strokeStyle="rgba(0,255,255,.6)";
+    ctx.lineWidth=4;
+    ctx.beginPath();
+    ctx.arc(this.x-cam.x,this.y-cam.y,this.r,0,Math.PI*2);
+    ctx.stroke();
+  }
+}
+
+/* ================= BULLET ================= */
+class Bullet{
+  constructor(x,y,ang,speed,dmg,owner){
+    this.x=x;this.y=y;
+    this.sx=x;this.sy=y;
+    this.vx=Math.cos(ang)*speed;
+    this.vy=Math.sin(ang)*speed;
+    this.dmg=dmg;this.owner=owner;
+    this.r=3;this.dead=false;
+  }
+  update(){
+    this.x+=this.vx;this.y+=this.vy;
+    if(dist(this,{x:this.sx,y:this.sy})>CONFIG.bulletRange)this.dead=true;
+
+    for(const o of obstacles){
+      if(o.collideCircle(this.x,this.y,this.r)){this.dead=true;return;}
+    }
+
+    if(this.owner==="player"){
+      enemies.forEach(e=>{
+        if(!e.dead && dist(this,e)<e.r+this.r){
+          e.hp-=this.dmg;e.hit=5;SFX.hit();this.dead=true;
+        }
+      });
+    }else{
+      if(dist(this,player)<player.r+this.r){
+        player.hp-=this.dmg;SFX.hit();this.dead=true;
+      }
+    }
+  }
+  draw(){
+    ctx.fillStyle=this.owner==="enemy"?"orange":"white";
+    ctx.beginPath();
+    ctx.arc(this.x-cam.x,this.y-cam.y,this.r,0,Math.PI*2);
+    ctx.fill();
+  }
+}
+
+/* ================= PLAYER ================= */
+class Player{
+  constructor(){
+    this.x=CONFIG.mapSize/2;
+    this.y=CONFIG.mapSize/2;
+    this.r=15;this.hp=100;
+    this.mag=12;this.ammo=12;this.reserve=60;
+    this.reload=false;this.lastShot=0;
+  }
+  tryMove(nx,ny){
+    for(const o of obstacles){
+      if(o.collideCircle(nx,ny,this.r))return;
+    }
+    this.x=nx;this.y=ny;
+  }
+  shoot(t){
+    if(this.reload||this.ammo<=0||t-this.lastShot<250)return;
+    const mx=mouse.x+cam.x,my=mouse.y+cam.y;
+    const ang=Math.atan2(my-this.y,mx-this.x);
+    bullets.push(new Bullet(this.x,this.y,ang,12,18,"player"));
+    this.ammo--;this.lastShot=t;SFX.shoot();
+  }
+  doReload(){
+    if(this.reload||this.ammo===this.mag||this.reserve<=0)return;
+    this.reload=true;SFX.reload();
+    setTimeout(()=>{
+      const n=Math.min(this.mag-this.ammo,this.reserve);
+      this.ammo+=n;this.reserve-=n;this.reload=false;
+    },1200);
+  }
+  update(t){
+    let dx=(keys.a?-1:0)+(keys.d?1:0);
+    let dy=(keys.w?-1:0)+(keys.s?1:0);
+    const l=Math.hypot(dx,dy)||1;
+    this.tryMove(
+      clamp(this.x+dx/l*3,0,CONFIG.mapSize),
+      clamp(this.y+dy/l*3,0,CONFIG.mapSize)
+    );
+    if(mouse.click){this.shoot(t);mouse.click=false;}
+    if(keys.r)this.doReload();
+  }
+  draw(){
+    const px=this.x-cam.x, py=this.y-cam.y;
+    const mx=mouse.x+cam.x, my=mouse.y+cam.y;
+    const lookAng=Math.atan2(my-this.y,mx-this.x);
+    const coneLen=CONFIG.viewRadius;
+    const halfCone=(CONFIG.viewConeAngle/2)*(Math.PI/180);
+    ctx.beginPath();
+    ctx.moveTo(px,py);
+    ctx.arc(px,py,coneLen,lookAng-halfCone,lookAng+halfCone);
+    ctx.closePath();
+    ctx.fillStyle=`rgba(0,255,100,${CONFIG.viewConeOpacity})`;
+    ctx.fill();
+    ctx.fillStyle="#0a0";
+    ctx.beginPath();
+    ctx.arc(px,py,this.r-2,0,Math.PI*2);
+    ctx.fill();
+    ctx.strokeStyle="#0f0";
+    ctx.lineWidth=3;
+    ctx.stroke();
+    const headLen=this.r+6;
+    ctx.strokeStyle="#0f0";
+    ctx.lineWidth=2;
+    ctx.beginPath();
+    ctx.moveTo(px,py);
+    ctx.lineTo(px+Math.cos(lookAng)*headLen,py+Math.sin(lookAng)*headLen);
+    ctx.stroke();
+  }
+}
+
+/* ================= ENEMY ================= */
+class Enemy{
+  constructor(){
+    this.x=Math.random()*CONFIG.mapSize;
+    this.y=Math.random()*CONFIG.mapSize;
+    this.r=14;this.hp=60;
+    this.dead=false;this.lastShot=0;
+    this.hit=0;
+  }
+  tryMove(tx,ty){
+    const nx=this.x+tx, ny=this.y+ty;
+    for(const o of obstacles){
+      if(o.collideCircle(nx,ny,this.r))return false;
+    }
+    this.x=nx;this.y=ny;
+    return true;
+  }
+  update(t){
+    if(this.dead)return;
+    const dToZone=dist(this,zone);
+    const outsideZone=dToZone>zone.r-50;
+    const d=dist(this,player);
+    const seePlayer=d<CONFIG.enemyViewRange;
+
+    if(outsideZone){
+      const vx=(zone.x-this.x)/dToZone*CONFIG.enemySpeed*1.4;
+      const vy=(zone.y-this.y)/dToZone*CONFIG.enemySpeed*1.4;
+      if(!this.tryMove(vx,vy)){
+        const perpX=-vy*0.6; const perpY=vx*0.6;
+        this.tryMove(vx+perpX,vy+perpY)||this.tryMove(vx-perpX,vy-perpY);
+      }
+    }else if(seePlayer){
+      const vx=(player.x-this.x)/d*CONFIG.enemySpeed;
+      const vy=(player.y-this.y)/d*CONFIG.enemySpeed;
+      if(!this.tryMove(vx,vy)){
+        const perpX=-vy*0.5; const perpY=vx*0.5;
+        this.tryMove(vx+perpX,vy+perpY)||this.tryMove(vx-perpX,vy-perpY);
+      }
+      if(d<500 && t-this.lastShot>CONFIG.enemyFireRate){
+        const ang=Math.atan2(player.y-this.y,player.x-this.x);
+        bullets.push(new Bullet(this.x,this.y,ang,CONFIG.enemyBulletSpeed,CONFIG.enemyDamage,"enemy"));
+        this.lastShot=t;
+      }
+    }else{
+      const vx=(zone.x-this.x)/dToZone*CONFIG.enemySpeed*0.6;
+      const vy=(zone.y-this.y)/dToZone*CONFIG.enemySpeed*0.6;
+      this.tryMove(vx,vy);
+    }
+
+    if(outsideZone)this.hp-=CONFIG.zoneDamage*0.012;
+    if(this.hp<=0){this.dead=true;SFX.death();}
+    if(this.hit>0)this.hit--;
+  }
+  draw(){
+    ctx.fillStyle=this.dead?"rgba(255,0,0,.4)":(this.hit?"#fff":"red");
+    ctx.beginPath();
+    ctx.arc(this.x-cam.x,this.y-cam.y,this.dead?this.r+6:this.r,0,Math.PI*2);
+    ctx.fill();
+  }
+}
+
+/* ================= ITEM ================= */
+class Item{
+  constructor(){
+    this.x=Math.random()*CONFIG.mapSize;
+    this.y=Math.random()*CONFIG.mapSize;
+    this.picked=false;
+  }
+  update(){
+    if(this.picked)return;
+    if(dist(this,player)<25){
+      pickupUI.style.display="block";
+      if(keys.e){
+        player.reserve+=12;
+        SFX.pickup();
+        this.picked=true;
+        pickupUI.style.display="none";
+      }
+    }
+  }
+  draw(){
+    if(!this.picked){
+      ctx.fillStyle="yellow";
+      ctx.fillRect(this.x-cam.x-5,this.y-cam.y-5,10,10);
+    }
+  }
+}
+
+/* ================= INIT ================= */
+const player=new Player();
+const enemies=[...Array(CONFIG.enemyCount)].map(()=>new Enemy());
+const bullets=[];
+const items=[...Array(8)].map(()=>new Item());
+const obstacles=[...Array(CONFIG.obstacleCount)].map(()=>new Obstacle());
+const zone=new Zone();
+
+const hud=document.getElementById("hud");
+const pickupUI=document.getElementById("pickup");
+const overlay=document.getElementById("overlay");
+const box=document.getElementById("box");
+
+let started=false,gameOver=false;
+
+/* ================= LOOP ================= */
+function loop(t){
+  if(!started||gameOver){requestAnimationFrame(loop);return;}
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  player.update(t);
+  enemies.forEach(e=>e.update(t));
+  bullets.forEach(b=>b.update());
+  items.forEach(i=>i.update());
+  zone.update();
+
+  cam.x=player.x-canvas.width/2;
+  cam.y=player.y-canvas.height/2;
+
+  zone.draw();
+  obstacles.forEach(o=>o.draw());
+  items.forEach(i=>i.draw());
+  bullets.filter(b=>!b.dead).forEach(b=>b.draw());
+  enemies.forEach(e=>e.draw());
+  player.draw();
+
+  const cx=canvas.width/2, cy=canvas.height/2;
+  const fogR=Math.max(Math.max(canvas.width,canvas.height)*0.8,CONFIG.viewRadius*1.6);
+  const grad=ctx.createRadialGradient(cx,cy,0,cx,cy,fogR);
+  const viewNorm=Math.min(1,CONFIG.viewRadius/fogR);
+  grad.addColorStop(0,"rgba(0,0,0,0)");
+  grad.addColorStop(Math.max(0.01,viewNorm*0.92),"rgba(0,0,0,0)");
+  grad.addColorStop(viewNorm,"rgba(0,0,0,1)");
+  grad.addColorStop(1,"rgba(0,0,0,1)");
+  ctx.fillStyle=grad;
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  hud.innerHTML=
+    `HP: ${player.hp|0}<br>`+
+    `Ammo: ${player.ammo}/${player.reserve}<br>`+
+    `Reloading: ${player.reload}<br>`+
+    `Enemies: ${enemies.filter(e=>!e.dead).length}`;
+
+  mctx.clearRect(0,0,mini.width,mini.height);
+  const s=mini.width/CONFIG.mapSize;
+  mctx.fillStyle="#0f0";mctx.fillRect(player.x*s-2,player.y*s-2,4,4);
+  mctx.fillStyle="red";
+  enemies.forEach(e=>!e.dead&&mctx.fillRect(e.x*s-2,e.y*s-2,4,4));
+
+  if(player.hp<=0)endGame("YOU LOSE");
+  if(enemies.every(e=>e.dead))endGame("YOU WIN");
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+function endGame(text){
+  gameOver=true;
+  overlay.style.display="flex";
+  box.innerHTML=`<h2>${text}</h2><button onclick="location.reload()">RESTART</button>`;
+}
+
+/* ================= START ================= */
+document.getElementById("playBtn").onclick=()=>{
+  audioCtx.resume();
+  overlay.style.display="none";
+  started=true;
+};
+</script>
+</body>
+</html>
